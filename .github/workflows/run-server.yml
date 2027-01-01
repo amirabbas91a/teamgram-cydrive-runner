@@ -1,0 +1,165 @@
+name: Run Teamgram + CyDrive Server
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '0 */6 * * *'
+
+permissions:
+  contents: write
+  actions: write
+
+jobs:
+  teamgram-server:
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+
+    steps:
+      - name: Checkout runner repo
+        uses: actions/checkout@v4
+
+      - name: Setup Go 1.23
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.23.0'
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install Python deps for S3-CyDrive bridge
+        run: pip install aiohttp
+
+      - name: Clone Teamgram Server
+        run: |
+          git clone --depth 1 https://github.com/teamgram/teamgram-server.git teamgram-src
+
+      - name: Cache Teamgram compiled binaries
+        id: cache-teamgram
+        uses: actions/cache@v4
+        with:
+          path: |
+            teamgram-src/teamgramd/bin/idgen
+            teamgram-src/teamgramd/bin/status
+            teamgram-src/teamgramd/bin/authsession
+            teamgram-src/teamgramd/bin/dfs
+            teamgram-src/teamgramd/bin/media
+            teamgram-src/teamgramd/bin/biz
+            teamgram-src/teamgramd/bin/msg
+            teamgram-src/teamgramd/bin/sync
+            teamgram-src/teamgramd/bin/bff
+            teamgram-src/teamgramd/bin/session
+            teamgram-src/teamgramd/bin/gnetway
+          key: teamgram-bins-${{ runner.os }}-v1
+
+      - name: Build Teamgram binaries (if not cached)
+        if: steps.cache-teamgram.outputs.cache-hit != 'true'
+        working-directory: teamgram-src
+        run: |
+          chmod +x build.sh
+          ./build.sh
+
+      - name: Start core infra (etcd, redis, mysql, kafka)
+        run: |
+          docker compose -f docker-compose.infra.yml up -d
+          echo "Waiting for MySQL..."
+          for i in $(seq 1 40); do
+            if docker exec mysql mysqladmin ping -h 127.0.0.1 -uroot -proot --silent; then
+              break
+            fi
+            sleep 3
+          done
+          echo "Waiting for Redis..."
+          for i in $(seq 1 20); do
+            if docker exec redis redis-cli ping | grep -q PONG; then
+              break
+            fi
+            sleep 2
+          done
+
+      - name: Restore backup from GitHub Release or init MySQL schema
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mkdir -p backup
+          if gh release download latest-backup -D backup --pattern "teamgram.sql.gz" 2>/dev/null; then
+            echo "Restoring MySQL from latest-backup..."
+            gunzip -c backup/teamgram.sql.gz | docker exec -i mysql mysql -uroot -proot teamgram
+          else
+            echo "Initializing fresh Teamgram SQL schema..."
+            for sql in teamgram-src/teamgramd/deploy/sql/*.sql; do
+              docker exec -i mysql mysql -uroot -proot teamgram < "$sql" || true
+            done
+          fi
+          if gh release download latest-backup -D backup --pattern "s3_index.db.gz" 2>/dev/null; then
+            gunzip -c backup/s3_index.db.gz > ./s3_index.db
+          fi
+
+      - name: Start S3-CyDrive bridge (port 9000)
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_STORAGE_CHAT_ID: ${{ secrets.TELEGRAM_STORAGE_CHAT_ID }}
+        run: |
+          nohup python3 s3_cydrive.py > s3_cydrive.log 2>&1 &
+          sleep 2
+
+      - name: Start Teamgram services
+        working-directory: teamgram-src/teamgramd/bin
+        run: |
+          mkdir -p ../logs
+          for svc in idgen status authsession dfs media biz msg sync bff session gnetway; do
+            echo "Starting $svc..."
+            nohup ./$svc -f=../etc/$svc.yaml > ../logs/$svc.out 2>&1 &
+            sleep 2
+          done
+          sleep 5
+          ss -tulpn | grep -E '10443|11443|9000' || true
+
+      - name: Start Cloudflare Quick Tunnel and publish endpoint
+        env:
+          CF_ENDPOINT_SECRET: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+        run: |
+          curl -sL https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 -o /tmp/cloudflared
+          chmod +x /tmp/cloudflared
+          nohup /tmp/cloudflared tunnel --no-autoupdate --url http://127.0.0.1:11443 > /tmp/cloudflared.log 2>&1 &
+          TUNNEL_HOST=""
+          for i in $(seq 1 30); do
+            TUNNEL_HOST=$(grep -oE 'https://[a-z0-9-]+\.trycloudflare\.com' /tmp/cloudflared.log | head -n1 | sed 's|https://||')
+            if [ -n "$TUNNEL_HOST" ]; then
+              break
+            fi
+            sleep 2
+          done
+          echo "Active Tunnel Host: $TUNNEL_HOST"
+          test -n "$TUNNEL_HOST"
+          curl -sS -X POST https://telegram-cf-backend.zexa.workers.dev/api/teamgram-endpoint \
+            -H "Content-Type: application/json" \
+            -H "X-Admin-Secret: $CF_ENDPOINT_SECRET" \
+            -d "{\"host\":\"$TUNNEL_HOST\"}"
+
+      - name: Keep alive for 5h45m with periodic backups and self-handoff
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          backup_now() {
+            mkdir -p backup
+            docker exec mysql mysqldump -uroot -proot --single-transaction teamgram | gzip > backup/teamgram.sql.gz
+            if [ -f ./s3_index.db ]; then
+              gzip -c ./s3_index.db > backup/s3_index.db.gz
+            fi
+            gh release create latest-backup backup/* --title "Latest Auto Backup" --notes "Automated 6h runner state" --clobber 2>/dev/null || \
+            gh release upload latest-backup backup/* --clobber
+          }
+
+          # 23 iterations * 15 min = 345 minutes (5h45m)
+          for i in $(seq 1 23); do
+            sleep 900
+            echo "Running periodic backup #$i..."
+            backup_now || true
+          done
+
+          echo "Final backup before 6h handoff..."
+          backup_now || true
+          echo "Triggering next 6h runner..."
+          gh workflow run run-server.yml || true
