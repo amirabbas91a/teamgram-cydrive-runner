@@ -129,6 +129,13 @@ jobs:
               echo "OK: $svc is running"
             fi
           done
+          ss -tulpn | grep -E '9000|10443|11443|20010|20110|20120|20450|20640' || true
+          for errlog in ../logs/*/error.log; do
+            if [ -s "$errlog" ]; then
+              echo "=== $errlog ==="
+              tail -n 20 "$errlog" || true
+            fi
+          done
 
       - name: Start Cloudflare Quick Tunnel and publish endpoint
         env:
