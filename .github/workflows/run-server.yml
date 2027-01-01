@@ -77,6 +77,13 @@ jobs:
             fi
             sleep 2
           done
+          echo "Waiting for Etcd (2379) & Kafka (9092)..."
+          for i in $(seq 1 30); do
+            if (echo > /dev/tcp/127.0.0.1/2379) 2>/dev/null && (echo > /dev/tcp/127.0.0.1/9092) 2>/dev/null; then
+              break
+            fi
+            sleep 2
+          done
 
       - name: Restore backup from GitHub Release or init MySQL schema
         env:
@@ -114,7 +121,14 @@ jobs:
             sleep 2
           done
           sleep 5
-          ss -tulpn | grep -E '10443|11443|9000' || true
+          for svc in idgen status authsession dfs media biz msg sync bff session gnetway; do
+            if ! pgrep -x "$svc" >/dev/null; then
+              echo "ERROR: $svc is NOT running! Last 30 lines of $svc.out:"
+              tail -n 30 ../logs/$svc.out || true
+            else
+              echo "OK: $svc is running"
+            fi
+          done
 
       - name: Start Cloudflare Quick Tunnel and publish endpoint
         env:
