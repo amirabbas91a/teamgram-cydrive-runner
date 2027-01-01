@@ -65,7 +65,7 @@ jobs:
           docker compose -f docker-compose.infra.yml up -d
           echo "Waiting for MySQL..."
           for i in $(seq 1 40); do
-            if docker exec mysql mysqladmin ping -h 127.0.0.1 -uroot -proot --silent; then
+            if docker exec mysql mysqladmin ping -h 127.0.0.1 -uroot --silent; then
               break
             fi
             sleep 3
@@ -85,11 +85,11 @@ jobs:
           mkdir -p backup
           if gh release download latest-backup -D backup --pattern "teamgram.sql.gz" 2>/dev/null; then
             echo "Restoring MySQL from latest-backup..."
-            gunzip -c backup/teamgram.sql.gz | docker exec -i mysql mysql -uroot -proot teamgram
+            gunzip -c backup/teamgram.sql.gz | docker exec -i mysql mysql -uroot teamgram
           else
             echo "Initializing fresh Teamgram SQL schema..."
             for sql in teamgram-src/teamgramd/deploy/sql/*.sql; do
-              docker exec -i mysql mysql -uroot -proot teamgram < "$sql" || true
+              docker exec -i mysql mysql -uroot teamgram < "$sql" || true
             done
           fi
           if gh release download latest-backup -D backup --pattern "s3_index.db.gz" 2>/dev/null; then
@@ -144,7 +144,7 @@ jobs:
         run: |
           backup_now() {
             mkdir -p backup
-            docker exec mysql mysqldump -uroot -proot --single-transaction teamgram | gzip > backup/teamgram.sql.gz
+            docker exec mysql mysqldump -uroot --single-transaction teamgram | gzip > backup/teamgram.sql.gz
             if [ -f ./s3_index.db ]; then
               gzip -c ./s3_index.db > backup/s3_index.db.gz
             fi
