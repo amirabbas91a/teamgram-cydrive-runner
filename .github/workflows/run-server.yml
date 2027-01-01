@@ -172,13 +172,17 @@ jobs:
             if [ -f ./s3_index.db ]; then
               gzip -c ./s3_index.db > backup/s3_index.db.gz
             fi
-            gh release create latest-backup backup/* --title "Latest Auto Backup" --notes "Automated 6h runner state" --clobber 2>/dev/null || \
-            gh release upload latest-backup backup/* --clobber
+            gh release upload latest-backup backup/* --clobber 2>/dev/null || \
+            gh release create latest-backup backup/* --title "Latest Auto Backup" --notes "Automated 6h runner state"
           }
 
-          # 23 iterations * 15 min = 345 minutes (5h45m)
-          for i in $(seq 1 23); do
-            sleep 900
+          sleep 60
+          echo "Running initial backup..."
+          backup_now || true
+
+          # 68 iterations * 5 min = 340 minutes (5h40m)
+          for i in $(seq 1 68); do
+            sleep 300
             echo "Running periodic backup #$i..."
             backup_now || true
           done
