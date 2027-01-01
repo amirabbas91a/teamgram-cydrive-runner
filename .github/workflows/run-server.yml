@@ -51,7 +51,10 @@ jobs:
             teamgram-src/teamgramd/bin/bff
             teamgram-src/teamgramd/bin/session
             teamgram-src/teamgramd/bin/gnetway
-          key: teamgram-bins-${{ runner.os }}-v1
+          key: teamgram-bins-${{ runner.os }}-v2
+
+      - name: Apply Teamgram unlock patches
+        run: python3 patches/apply_patches.py teamgram-src
 
       - name: Build Teamgram binaries (if not cached)
         if: steps.cache-teamgram.outputs.cache-hit != 'true'
